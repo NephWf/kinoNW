@@ -841,6 +841,39 @@
       .token-row { flex-direction: column; }
     }
 
+    .gh-box { margin-top: 0; }
+    .gh-box summary {
+      cursor: pointer;
+      list-style: none;
+    }
+    .gh-box summary::-webkit-details-marker { display: none; }
+    .gh-box summary::after {
+      content: "▸";
+      float: right;
+      color: var(--muted);
+      font-family: "Manrope", system-ui, sans-serif;
+      font-size: 16px;
+      font-weight: 600;
+    }
+    .gh-box[open] summary::after { content: "▾"; }
+    .gh-box .token-hint { margin-top: 10px; }
+    .gh-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 8px;
+    }
+    .gh-actions[hidden],
+    .gh-connect[hidden] { display: none; }
+    .gh-status {
+      min-height: 18px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .gh-status.ok { color: var(--ok); }
+    .gh-status.err { color: #ef7a7a; }
+    .gh-status.wait { color: var(--gold); }
+
     footer .ghost {
       padding: 8px 16px;
       border: 1px solid var(--line);
@@ -1092,6 +1125,19 @@
         </div>
         <div class="token-msg" id="tokenMsg"></div>
       </div>
+      <details class="token-box gh-box" id="ghBox">
+        <summary class="token-title">Синхронизация с GitHub</summary>
+        <p class="token-hint">Необязательно. Достаточно Fine-grained PAT только для репозитория <b>NephWf/kinoNW</b> с правом <b>Contents: Read and write</b>. Токен хранится только в этом браузере.</p>
+        <div class="token-row gh-connect" id="ghConnectRow">
+          <input id="ghToken" type="password" placeholder="github_pat_…" spellcheck="false" autocomplete="off" />
+          <button class="ghost random" id="ghConnect" type="button">Подключить</button>
+        </div>
+        <div class="gh-actions" id="ghActions" hidden>
+          <button class="ghost random" id="ghRefresh" type="button">Обновить с GitHub</button>
+          <button class="ghost" id="ghDisconnect" type="button">Отключить</button>
+        </div>
+        <div class="gh-status" id="ghStatus"></div>
+      </details>
       <button class="ghost" id="resetBtn" title="Сбросить все отметки">Сбросить все отметки</button>
       <div>Топ-500 скопирован с Кинопоиска 9 сентября 2026. В карточке — постер, короткое описание и сведения «О фильме».</div>
     </footer>
@@ -1280,8 +1326,12 @@ const KEY = "kinochecklist:v1";
     }
 
     function save() {
-      localStorage.setItem(KEY, JSON.stringify([...state.watched]));
       refreshToken();
+      if (githubSync.active) {
+        scheduleGithubSave();
+        return;
+      }
+      localStorage.setItem(KEY, JSON.stringify([...state.watched]));
     }
 
     function saveLater() {
@@ -2023,7 +2073,235 @@ const KEY = "kinochecklist:v1";
       render();
     });
 
+    const GH_TOKEN_KEY = "kinochecklist:github-pat:v1";
+    const GH_API = "https://api.github.com/repos/NephWf/kinoNW/contents/watched.json";
+    const GH_SAVE_DELAY = 1000;
+    const githubSync = {
+      active: false,
+      token: "",
+      sha: null,
+      timer: null,
+      inFlight: false,
+      queued: false
+    };
+
+    function readLocalWatched() {
+      try { return new Set(JSON.parse(localStorage.getItem(KEY) || "[]")); }
+      catch (e) { return new Set(); }
+    }
+
+    function watchedIds() {
+      return [...state.watched].filter((id) => id >= 1 && id <= 500).sort((a, b) => a - b);
+    }
+
+    function utf8ToBase64(str) {
+      const bytes = new TextEncoder().encode(str);
+      let bin = "";
+      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+      return btoa(bin);
+    }
+
+    function base64ToUtf8(b64) {
+      const bin = atob(String(b64 || "").replace(/\s/g, ""));
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      return new TextDecoder().decode(bytes);
+    }
+
+    function githubHeaders(token) {
+      return {
+        Authorization: "Bearer " + token,
+        Accept: "application/vnd.github+json"
+      };
+    }
+
+    function setGithubStatus(text, kind) {
+      const el = document.getElementById("ghStatus");
+      if (!el) return;
+      el.className = "gh-status" + (kind ? " " + kind : "");
+      el.textContent = text || "";
+    }
+
+    function githubErrorMessage(status) {
+      if (status === 401) return "Неверный токен GitHub (401). Проверьте Fine-grained PAT.";
+      if (status === 403) return "Недостаточно прав (403). Нужен Contents: Read and write для NephWf/kinoNW.";
+      if (status === 404) return "Файл watched.json не найден.";
+      return "Ошибка GitHub (" + status + ").";
+    }
+
+    function setGithubUi(connected) {
+      const box = document.getElementById("ghBox");
+      const connectRow = document.getElementById("ghConnectRow");
+      const actions = document.getElementById("ghActions");
+      if (connectRow) connectRow.hidden = connected;
+      if (actions) actions.hidden = !connected;
+      if (connected && box) box.open = true;
+    }
+
+    function parseWatchedPayload(text) {
+      const data = JSON.parse(text);
+      const list = Array.isArray(data) ? data : (data && data.watched);
+      if (!Array.isArray(list)) throw new Error("bad payload");
+      const next = new Set();
+      for (const raw of list) {
+        const id = Number(raw);
+        if (id >= 1 && id <= 500) next.add(id);
+      }
+      return next;
+    }
+
+    async function fetchWatchedFile(token) {
+      const res = await fetch(GH_API + "?ref=main", {
+        method: "GET",
+        headers: githubHeaders(token),
+        cache: "no-store"
+      });
+      if (res.status === 404) return { missing: true, sha: null, watched: new Set() };
+      if (!res.ok) {
+        const err = new Error(githubErrorMessage(res.status));
+        err.status = res.status;
+        throw err;
+      }
+      const payload = await res.json();
+      const text = payload.encoding === "base64" ? base64ToUtf8(payload.content) : String(payload.content || "");
+      return { missing: false, sha: payload.sha || null, watched: parseWatchedPayload(text) };
+    }
+
+    function applyGithubWatched(watched) {
+      state.watched = watched;
+      render();
+    }
+
+    async function pullFromGithub(token, { silent } = {}) {
+      if (!silent) setGithubStatus("Загрузка с GitHub…", "wait");
+      const file = await fetchWatchedFile(token);
+      githubSync.sha = file.sha;
+      applyGithubWatched(file.watched);
+      if (file.missing) setGithubStatus("Подключено к GitHub. Файла watched.json ещё нет — он появится после первой отметки.", "ok");
+      else setGithubStatus("Подключено к GitHub", "ok");
+      return file;
+    }
+
+    function scheduleGithubSave() {
+      if (!githubSync.active) return;
+      clearTimeout(githubSync.timer);
+      setGithubStatus("Сохранение…", "wait");
+      githubSync.timer = setTimeout(() => { flushGithubSave(); }, GH_SAVE_DELAY);
+    }
+
+    async function putWatchedFile(token, retried) {
+      const body = {
+        message: "Update watched checklist",
+        content: utf8ToBase64(JSON.stringify({
+          updatedAt: new Date().toISOString(),
+          watched: watchedIds()
+        }, null, 2) + "\n"),
+        branch: "main"
+      };
+      if (githubSync.sha) body.sha = githubSync.sha;
+      const res = await fetch(GH_API, {
+        method: "PUT",
+        headers: Object.assign({ "Content-Type": "application/json" }, githubHeaders(token)),
+        cache: "no-store",
+        body: JSON.stringify(body)
+      });
+      if (res.status === 409 && !retried) {
+        const latest = await fetchWatchedFile(token);
+        githubSync.sha = latest.sha;
+        return putWatchedFile(token, true);
+      }
+      if (!res.ok) {
+        const err = new Error(githubErrorMessage(res.status));
+        err.status = res.status;
+        throw err;
+      }
+      const payload = await res.json();
+      githubSync.sha = (payload.content && payload.content.sha) || githubSync.sha;
+    }
+
+    async function flushGithubSave() {
+      if (!githubSync.active || !githubSync.token) return;
+      if (githubSync.inFlight) {
+        githubSync.queued = true;
+        return;
+      }
+      githubSync.inFlight = true;
+      githubSync.queued = false;
+      setGithubStatus("Сохранение…", "wait");
+      try {
+        await putWatchedFile(githubSync.token, false);
+        if (!githubSync.queued) setGithubStatus("Сохранено", "ok");
+      } catch (err) {
+        const msg = err && err.status ? err.message : "Ошибка сети. Не удалось сохранить на GitHub.";
+        setGithubStatus(msg, "err");
+      } finally {
+        githubSync.inFlight = false;
+        if (githubSync.queued && githubSync.active) {
+          githubSync.queued = false;
+          scheduleGithubSave();
+        }
+      }
+    }
+
+    async function connectGithub(rawToken, { persist }) {
+      const token = String(rawToken || "").trim();
+      if (!token) {
+        setGithubStatus("Вставьте GitHub Personal Access Token.", "err");
+        return;
+      }
+      try {
+        await pullFromGithub(token);
+        githubSync.active = true;
+        githubSync.token = token;
+        if (persist) localStorage.setItem(GH_TOKEN_KEY, token);
+        const input = document.getElementById("ghToken");
+        if (input) input.value = "";
+        setGithubUi(true);
+      } catch (err) {
+        githubSync.active = false;
+        githubSync.token = "";
+        setGithubUi(false);
+        const msg = err && err.status ? err.message : "Ошибка сети. Не удалось подключиться к GitHub.";
+        setGithubStatus(msg, "err");
+      }
+    }
+
+    function disconnectGithub() {
+      clearTimeout(githubSync.timer);
+      githubSync.active = false;
+      githubSync.token = "";
+      githubSync.sha = null;
+      githubSync.queued = false;
+      localStorage.removeItem(GH_TOKEN_KEY);
+      state.watched = readLocalWatched();
+      setGithubUi(false);
+      setGithubStatus("Синхронизация отключена. Снова используется локальный список.", "");
+      render();
+    }
+
+    document.getElementById("ghConnect").addEventListener("click", () => {
+      connectGithub(document.getElementById("ghToken").value, { persist: true });
+    });
+    document.getElementById("ghToken").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") connectGithub(e.target.value, { persist: true });
+    });
+    document.getElementById("ghRefresh").addEventListener("click", async () => {
+      if (!githubSync.active) return;
+      try {
+        await pullFromGithub(githubSync.token);
+      } catch (err) {
+        const msg = err && err.status ? err.message : "Ошибка сети. Не удалось обновить с GitHub.";
+        setGithubStatus(msg, "err");
+      }
+    });
+    document.getElementById("ghDisconnect").addEventListener("click", disconnectGithub);
+
     render();
+    const savedGithubToken = (() => {
+      try { return localStorage.getItem(GH_TOKEN_KEY) || ""; }
+      catch (e) { return ""; }
+    })();
+    if (savedGithubToken) connectGithub(savedGithubToken, { persist: false });
     </script>
 </body>
 </html>
